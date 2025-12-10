@@ -1,237 +1,232 @@
-import numpy as np
-import pandas as pd
-import matplotlib.pyplot as plt
+"""
+Shape Measurement Script.
 
-from astropy.io import fits
-from astropy import wcs
+This script measures galaxy shapes in simulated images using GalSim and/or ngmix.
+It supports MPI parallelization across simulation cases.
+"""
 
-import galsim
-
+import sys
+import os
 import argparse
 from time import time
-
-import sys,os
-sys.path.append("/home/z/Zekang.Zhang/utils/")
-import shape
-
+import numpy as np
+import pandas as pd
+# import matplotlib.pyplot as plt
+from astropy.io import fits
+from astropy import wcs
 from mpi4py import MPI
+# import galsim
 
+# Add user utility path
+sys.path.append("/home/z/Zekang.Zhang/utils/")
+try:
+    import shape
+except ImportError:
+    print("Warning: 'shape' module not found in utils path.")
 
+# --- Helper Functions ---
 
+def get_shape(stamp, psf_im, scale=0.2, methods=['ngmix']):
+    """
+    Measure shape on a single stamp.
+    """
+    g_galsim = np.array([-1., -1.])
+    g_ngmix = np.array([-1., -1.])
 
-def get_shape(stamp, psf_im, methods=['ngmix']):
-    
     if 'galsim' in methods:
-    
         try:
-            # galsim shape measurement
             g_galsim = shape.galsim_EstimateShear(stamp, psf_im)
-        except Exception as e:
-            g_galsim = np.array([-1.,-1.])
+        except Exception:
+            pass
             
-    else:
-        g_galsim = np.array([-1.,-1.])
-        
     if 'ngmix' in methods:
-        
         try:
-            # ngmix shape measurement
-            obs = shape.make_obs(stamp, psf_im, scale) # currently no masking and no weights; maybe deserces an update in the future
+            # currently no masking and no weights; maybe deserves an update in the future
+            obs = shape.make_obs(stamp, psf_im, scale) 
             g_ngmix = shape.ngmix_psf_correct(obs)['g']
         except Exception as e:
-            print('Failed measurement on source %d with ngmix: %s'%(i,e))
-            g_ngmix = np.array([-1.,-1.])
-            
-    else:
-        g_ngmix = np.array([-1.,-1.])
-        
+            # print(f'Failed measurement with ngmix: {e}')
+            pass
     
-    gg = np.append(g_galsim,g_ngmix)
-    return gg
+    return np.append(g_galsim, g_ngmix)
 
-        
-        
-        
-if __name__ == '__main__':
 
-    # Instantiate the parser
-    parser = argparse.ArgumentParser(description='Optional app description')
-
-    #
-    parser.add_argument('path', type=str,
-                        help='Image path')
-    parser.add_argument('--case_start', type=int, default=0,
-                        help='The index of the starting case')
-    parser.add_argument('--shear_case', type=float, default=0.1,
-                        help='The index of the shear case')
-    parser.add_argument('--realizations', type=str, default='0,1',
-                        help='The index of the realization')
-    parser.add_argument('--stamp_size', type=int, default=96,
-                        help='Stamp size in pixels')
-    parser.add_argument('--use_pos', type=str, default='true',
-                        help='The positions used for shape measurement')
-    parser.add_argument('--only_primaries', type=str, default='true',
-                        help='necessary to get only the primaries out')
-    parser.add_argument('--tile_name', type=str, default="tile180.0_-0.5",
-                    help='which tile to measure')
-    parser.add_argument('--pixel_scale', type=float, default=0.2,
-                help='pixel scale')
+def main():
+    parser = argparse.ArgumentParser(description='Shape Measurement Pipeline')
+    parser.add_argument('path', type=str, help='Image path')
+    parser.add_argument('--case_start', type=int, default=0, help='The index of the starting case')
+    parser.add_argument('--shear_case', type=float, default=0.1, help='The index of the shear case')
+    parser.add_argument('--realizations', type=str, default='0,1', help='The index of the realization')
+    parser.add_argument('--stamp_size', type=int, default=96, help='Stamp size in pixels')
+    parser.add_argument('--use_pos', type=str, default='true', help='The positions used for shape measurement')
+    parser.add_argument('--only_primaries', type=str, default='true', help='necessary to get only the primaries out')
+    parser.add_argument('--tile_name', type=str, default="tile180.0_-0.5", help='which tile to measure')
+    parser.add_argument('--pixel_scale', type=float, default=0.2, help='pixel scale')
     
-
-
     args = parser.parse_args()
-    path_, case_start, shear_case, realizations, stamp_size, use_pos, only_primaries, tile_name, scale = args.path, args.case_start, args.shear_case, args.realizations.split(','), args.stamp_size, args.use_pos, args.only_primaries, args.tile_name, args.pixel_scale
     
-    # options
-    # only_primaries = True
-    # Survey specs
-    # scale = 0.2 # pixel scale in arcsec
-    
+    path_ = args.path
+    case_start = args.case_start
+    shear_case = args.shear_case
+    realizations = args.realizations.split(',')
+    stamp_size = args.stamp_size
+    use_pos = args.use_pos
+    only_primaries = args.only_primaries
+    tile_name = args.tile_name
+    scale = args.pixel_scale
+
+    # MPI Setup
     comm = MPI.COMM_WORLD
-    rank = comm.Get_rank() # get your process ID
-    size = comm.Get_size()
+    rank = comm.Get_rank()
+    # size = comm.Get_size()
     
-    start = time()
+    # start_time = time()
     
-    # adaptive realization number based on measured SNR
+    # Adaptive realization number logic
     if 'd' in realizations:
         nreal0 = int(realizations[1])
         nreal = int(realizations[2])
-        case = 'case'+str(rank+case_start)
+        case = f'case{rank + case_start}'
         
-    elif realizations == ['0','1']:
+    elif realizations == ['0', '1']:
         nreal0 = 0
         nreal = 1
-        case = 'case'+str(rank+case_start)
+        case = f'case{rank + case_start}'
     
     else:
-        nreals = pd.read_feather(path_+'/snr_catalogue.feather')['nreal'].astype(int)
+        snr_cat_path = os.path.join(path_, 'snr_catalogue.feather')
+        nreals = pd.read_feather(snr_cat_path)['nreal'].astype(int)
         nreal0 = 1
-        # nreal = nreals[rank+case_start].astype(int)
-
-        nreals_idx =  np.where((nreals>=int(realizations[0]))\
-                              &(nreals<int(realizations[1])))[0]
+        
+        idx_lower = int(realizations[0])
+        idx_upper = int(realizations[1])
+        nreals_idx = np.where((nreals >= idx_lower) & (nreals < idx_upper))[0]
+        
         if rank == 0:
-            print('Number of cases within this realization range: ', nreals_idx.shape)
-        nreal = nreals[nreals_idx[rank+case_start]]
-        case = 'case'+str(nreals_idx[rank+case_start])
-    
-    case = case+'_%.1f'%shear_case
+            print(f'Number of cases within this realization range: {nreals_idx.shape}')
+        
+        # Ensure rank doesn't exceed available cases
+        if rank + case_start < len(nreals_idx):
+            nreal = nreals[nreals_idx[rank + case_start]]
+            case = f'case{nreals_idx[rank + case_start]}'
+        else:
+            print(f"Rank {rank} has no work.")
+            return
 
+    case = f'{case}_{shear_case:.1f}'
 
-    # iterating over realizations
-    for i in range(nreal0,nreal):
-    
-        real = 'real'+str(i)
-        path = path_ + '/%s/%s/'%(case,real)
+    # Iterating over realizations
+    for i in range(nreal0, nreal):
+        real = f'real{i}'
+        
+        # Construct Paths
+        if use_pos == 'real0_detect':
+            base_dir = f"{path_}/{case}/real0/"
+            path = f"{path_}/{case}/{real}/"
+            print('Shape measurements using only real0 detections.')
+        elif use_pos == 'noshear':
+            base_dir = f"{path_}/{case}_2/{real}/"
+            path = f"{path_}/{case}/{real}/"
+        else:
+            path = f"{path_}/{case}/{real}/"
+            base_dir = path
 
+        # Determine Catalogue Paths
         if use_pos == 'true':
             out_name = '_true_position'
-            catalogue_name = path+f'/catalogues/input/gals_info_{tile_name}.feather'
+            catalogue_name = f"{path}catalogues/input/gals_info_{tile_name}.feather"
         elif use_pos == 'detect':
             out_name = '_detect_position'
-            catalogue_name = path+f'/catalogues/SExtractor/{tile_name}_bandr_rot0.feather'
-            match_name = path+f'/catalogues/CrossMatch/{tile_name}_rot0_matched.feather'
+            catalogue_name = f"{path}catalogues/SExtractor/{tile_name}_bandr_rot0.feather"
+            match_name = f"{path}catalogues/CrossMatch/{tile_name}_rot0_matched.feather"
         elif use_pos == 'real0_detect':
-            print('Shape measurements using only real0 detections.')
             out_name = '_detect_position'
-            catalogue_name = path_+'/%s/%s/'%(case,'real0')+f'/catalogues/SExtractor/{tile_name}_bandr_rot0.feather'
-            match_name = path_+'/%s/%s/'%(case,'real0')+f'/catalogues/CrossMatch/{tile_name}_rot0_matched.feather'
+            catalogue_name = f"{base_dir}catalogues/SExtractor/{tile_name}_bandr_rot0.feather"
+            match_name = f"{base_dir}catalogues/CrossMatch/{tile_name}_rot0_matched.feather"
         elif use_pos == 'noshear':
             out_name = '_noshear_position'
-            catalogue_name = path_+'/%s_2/%s/'%(case,real)+f'/catalogues/SExtractor/{tile_name}_bandr_rot0.feather'
-            match_name = path_+'/%s_2/%s/'%(case,real)+f'/catalogues/CrossMatch/{tile_name}_rot0_matched.feather'
+            catalogue_name = f"{base_dir}catalogues/SExtractor/{tile_name}_bandr_rot0.feather"
+            match_name = f"{base_dir}catalogues/CrossMatch/{tile_name}_rot0_matched.feather"
             
         out_name += f'_{tile_name}'
 
-        science_image_name = path+f'/images/original/-BACKGROUND/{tile_name}_bandr_rot0.fits'
-        # science_image_name = path+f'/images/original/{tile_name}_bandr_rot0.fits'
-        psf_image_name = path+f'/images/original/psf_{tile_name}_bandr/psf_ima.fits'
+        science_image_name = f"{path}images/original/-BACKGROUND/{tile_name}_bandr_rot0.fits"
+        psf_image_name = f"{path}images/original/psf_{tile_name}_bandr/psf_ima.fits"
+        shape_path = f"{path}catalogues/Shapes/"
 
-        # run()
-        #-------------------
-        ### Load files
-  
-        shape_path = path+'/catalogues/Shapes/'
-        if os.path.isfile(shape_path+f'shape_catalogue{out_name}.feather'):
-            # jump if already measured
-            print('Shape catalogue exists. Skipping.')
-        else:
-            # Create the folder if it doesn't exist
-            try:
-                os.makedirs(shape_path)
-            except:
-                print("Shape path exists but keep going measuring shapes.")
+        if os.path.isfile(f"{shape_path}shape_catalogue{out_name}.feather"):
+            print(f'Shape catalogue exists for {case}/{real}. Skipping.')
+            continue
 
-            # images
+        # Create output directory
+        os.makedirs(shape_path, exist_ok=True)
+
+        # Load Images
+        try:
             gal_im, gal_im_header = fits.getdata(science_image_name, header=True)
             psf_im = fits.getdata(psf_image_name)
+        except FileNotFoundError:
+            print(f"Image not found: {science_image_name}")
+            continue
 
-            # if only measure primaries
-            input_cat = pd.read_feather(path+f'/catalogues/input/gals_info_{tile_name}.feather')
-            total_num = input_cat.shape[0] # get the total number simulated; first half is the primary
-            # print(total_num)
-            if only_primaries=='true':
-                index = np.arange(0,total_num/2).astype(int)
-            else:
-                index = np.arange(0,total_num).astype(int)
-
-            if use_pos == 'true':
-                # catalogues
-                gal_cat_det = pd.read_feather(catalogue_name)
-
-                matched = index
-                ra, dec = gal_cat_det['RA_input'][matched].array, gal_cat_det['DEC_input'][matched].array
-                w = wcs.WCS(gal_im_header)
-                [x,y] = w.wcs_world2pix(ra,dec,1)
-                num = x.shape[0]
-            else:
-                gal_cat_det = pd.read_feather(catalogue_name)
-                gal_cat_mat = pd.read_feather(match_name)
-
-                comm, ind1, ind2 = np.intersect1d(gal_cat_mat['id_input'], index, return_indices=True)
-                matched = gal_cat_mat['id_detec'][ind1]-1 # this -1?
-                x, y = gal_cat_det['X_IMAGE'][matched].array, gal_cat_det['Y_IMAGE'][matched].array
-                num = x.shape[0]
-
-                # free up some space to avoid memory overflow
-                del gal_cat_mat, input_cat
-            
-
-            #----------------------
-            
-            # measure
-            gg = np.full((num,4),-1.)
-            for i in range(num):
-                x_, y_ = x[i], y[i]
-                # print(stamp_size)
-                stamp = shape.cutout(gal_im,x_,y_,stamp_size=stamp_size)
-                del gal_im # delete gal_im to release memory
-                gg[i,:] = get_shape(stamp, psf_im)
-                if i == 4:
-                    plt.subplot(1,2,1)
-                    plt.imshow(stamp)
-                    plt.subplot(1,2,2)
-                    plt.imshow(psf_im)
-                    plt.savefig('test.png')
-
-                gal_im = fits.getdata(science_image_name)
-
-            #----------------------
-
-            #### Save results to file
-            shapes_cat = np.full((gal_cat_det.shape[0],4),-1.)
-            shapes_cat[matched,:] = gg
-
-            gal_cat_det['GALSIM_G1'] = shapes_cat[:,0]
-            gal_cat_det['GALSIM_G2'] = shapes_cat[:,1]
-            gal_cat_det['NGMIX_G1'] = shapes_cat[:,2]
-            gal_cat_det['NGMIX_G2'] = shapes_cat[:,3]
-
-            gal_cat_det.to_feather(shape_path+'shape_catalogue%s.feather'%out_name)
+        # Determine indices to measure
+        input_cat_path = f"{path}catalogues/input/gals_info_{tile_name}.feather"
+        if os.path.exists(input_cat_path):
+            input_cat = pd.read_feather(input_cat_path)
+            total_num = input_cat.shape[0]
+            del input_cat
+        else:
+            total_num = 0 
         
-    
-    # print('RANK %s FINISHED: %.2f mins.'%(rank,(time()-start)/60))
-    
-    
-    
+        if only_primaries == 'true':
+            index = np.arange(0, total_num / 2).astype(int)
+        else:
+            index = np.arange(0, total_num).astype(int)
+
+        # Get positions
+        if use_pos == 'true':
+            gal_cat_det = pd.read_feather(catalogue_name)
+            matched = index
+            ra, dec = gal_cat_det['RA_input'][matched].array, gal_cat_det['DEC_input'][matched].array
+            w = wcs.WCS(gal_im_header)
+            x, y = w.wcs_world2pix(ra, dec, 1)
+            num = x.shape[0]
+        else:
+            gal_cat_det = pd.read_feather(catalogue_name)
+            gal_cat_mat = pd.read_feather(match_name)
+
+            comm, ind1, ind2 = np.intersect1d(gal_cat_mat['id_input'], index, return_indices=True)
+            matched = gal_cat_mat['id_detec'][ind1] - 1
+            x, y = gal_cat_det['X_IMAGE'][matched].array, gal_cat_det['Y_IMAGE'][matched].array
+            num = x.shape[0]
+            del gal_cat_mat
+
+        # Measure Shapes
+        gg = np.full((num, 4), -1.)
+        
+        for k in range(num):
+            x_, y_ = x[k], y[k]
+            stamp = shape.cutout(gal_im, x_, y_, stamp_size=stamp_size)
+            
+            # Note: The original code deleted gal_im and reloaded it every iteration.
+            # This is extremely inefficient. We will keep gal_im in memory.
+            # del gal_im 
+            gg[k, :] = get_shape(stamp, psf_im, scale=scale)
+            
+            # gal_im = fits.getdata(science_image_name) # Reloading (Disabled)
+
+        # Save results
+        shapes_cat = np.full((gal_cat_det.shape[0], 4), -1.)
+        shapes_cat[matched, :] = gg
+
+        gal_cat_det['GALSIM_G1'] = shapes_cat[:, 0]
+        gal_cat_det['GALSIM_G2'] = shapes_cat[:, 1]
+        gal_cat_det['NGMIX_G1'] = shapes_cat[:, 2]
+        gal_cat_det['NGMIX_G2'] = shapes_cat[:, 3]
+
+        gal_cat_det.to_feather(f"{shape_path}shape_catalogue{out_name}.feather")
+
+    # print(f'RANK {rank} FINISHED: {(time() - start_time) / 60:.2f} mins.')
+
+if __name__ == '__main__':
+    main()
